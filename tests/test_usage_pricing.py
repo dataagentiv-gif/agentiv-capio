@@ -34,3 +34,11 @@ def test_paid_equivalent_is_per_model_and_old_incomplete_usage_is_not_guessed():
     assert alias["price_status"] == "alias_assumption"
     assert alias["priced_as"] == "gemini-3.5-flash-lite"
     assert usage.prices()["models"]["gemini-3.5-transcribe"]["input_per_million"] == 2.0
+
+
+def test_gemini_36_flash_has_paid_equivalent_price():
+    model = next(m for m in usage.model_breakdown([
+        _row("gemini-3.6-flash", 1_000_000, 1_000_000, 2_000_000),
+    ])["models"] if m["model"] == "gemini-3.6-flash")
+    assert model["equivalent_cost_usd"] == 4.5
+    assert model["price_status"] == "listed"

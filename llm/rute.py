@@ -35,12 +35,10 @@ from utils.logging import get
 
 log = get(__name__)
 
-#: Urut menurut mutu, bukan menurut kecepatan. Diuji pada transkrip podcast
-#: 27 menit lewat jalur kode produksi. Yang menentukan urutan: berapa klip
-#: benar-benar keluar dari yang diminta, dan berapa persen start_idx cocok
-#: dengan hook yang ditulis model itu sendiri.
+#: Urutan tier mengikuti uji produksi. Gemini 3.6 menggantikan ID 3.5 Flash
+#: yang sekarang otomatis dialihkan Google ke 3.6 untuk request API.
 TIER = [
-    "gemini-3.5-flash",         # 5,0/5 klip · index 100% · 26 detik
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",    # 3,3/5 klip · index  93% ·  2 detik
     "gemini-flash-lite-latest", # 4,0/5 klip · index  85% ·  3 detik — alias,
                                 # satu-satunya yang tidak bisa ikut pensiun

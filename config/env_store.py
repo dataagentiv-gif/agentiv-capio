@@ -50,9 +50,8 @@ FIELDS = [
     # kosong berarti ikut tier bawaan.
     _f("GEMINI_MODELS", "Model Gemini (timpa urutan bawaan)", "API Key", kind="multi",
        lanjutan=True,
-       options=["gemini-3.5-flash", "gemini-3.5-flash-lite",
-                "gemini-flash-lite-latest", "gemini-3.1-flash-lite",
-                "gemini-3.7-flash"],
+       options=["gemini-3.6-flash", "gemini-3.5-flash-lite",
+                "gemini-flash-lite-latest", "gemini-3.1-flash-lite"],
        help="Biarkan kosong kecuali ada alasan khusus. Urutan bawaannya sudah "
             "berjenjang: model terbaik dipakai terus di SELURUH key, dan baru "
             "turun ke model berikutnya setelah kuotanya habis di semua key. "

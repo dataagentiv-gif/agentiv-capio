@@ -199,11 +199,11 @@ def test_model_satuan_yang_dipilih_sendiri_jadi_tier_teratas(monkeypatch):
     """Dihormati, tapi TIDAK menghapus cadangannya — kalau kuotanya habis, job
     tetap punya tempat turun."""
     monkeypatch.setattr(settings, "GEMINI_MODELS", "")
-    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-3.7-flash")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-3.1-flash-lite")
     hasil = rute.daftar()
-    assert hasil[0] == "gemini-3.7-flash"
+    assert hasil[0] == "gemini-3.1-flash-lite"
     assert len(hasil) > 1
-    assert hasil.count("gemini-3.7-flash") == 1
+    assert hasil.count("gemini-3.1-flash-lite") == 1
 
 
 def test_tier_bawaan_hanya_berisi_model_yang_lolos_uji():
@@ -212,6 +212,8 @@ def test_tier_bawaan_hanya_berisi_model_yang_lolos_uji():
     mengembalikan 42 segmen saat diminta 7, kelas pro tidak punya jatah gratis,
     dan -preview dipensiunkan tanpa pemberitahuan."""
     assert rute.TIER
+    assert rute.TIER[0] == "gemini-3.6-flash"
+    assert "gemini-3.5-flash" not in rute.TIER
     for m in rute.TIER:
         assert "preview" not in m
         assert "pro" not in m

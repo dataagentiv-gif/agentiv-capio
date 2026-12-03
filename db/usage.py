@@ -11,6 +11,7 @@ import uuid
 PAID_RATES = {
     "gemini-3.5-transcribe": ("2.00", "12.00"),
     "gemini-3.5-flash": ("1.50", "9.00"),
+    "gemini-3.6-flash": ("0.75", "3.75"),
     "gemini-3.5-flash-lite": ("0.30", "2.50"),
     "gemini-3.1-flash-lite": ("0.25", "1.50"),
     "gemini-2.5-flash-lite": ("0.10", "0.40"),
