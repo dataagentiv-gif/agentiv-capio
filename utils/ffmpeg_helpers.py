@@ -157,6 +157,35 @@ def silences(
     return out
 
 
+def silence_range(
+    audio: Path, start: float, end: float, deadline: Deadline, noise_db: float, min_dur: float
+) -> bool:
+    """True only when silencedetect covers the full requested range."""
+    duration = end - start
+    if start < 0 or duration <= 0:
+        return False
+    threshold = max(0.01, min(min_dur, duration))
+    proc = run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-v", "info",
+            "-ss", str(start), "-i", str(audio), "-t", str(duration),
+            "-af", f"silencedetect=n={noise_db}dB:d={threshold}",
+            "-f", "null", "-",
+        ],
+        deadline,
+        cap=60,
+    )
+    current = None
+    for kind, value in _SIL.findall(proc.stderr):
+        if kind == "start":
+            current = float(value)
+        elif current is not None:
+            if current <= 0.05 and float(value) >= duration - 0.05:
+                return True
+            current = None
+    return current is not None and current <= 0.05
+
+
 def probe(path: Path, deadline: Deadline) -> dict:
     """Kembalikan {duration, width, height} dari file video."""
     proc = run(

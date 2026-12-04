@@ -4,7 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from api.schemas import JobCreate
 from db import agent_sessions as sessions, jobs
@@ -48,6 +48,17 @@ class Message(Mutation):
 class Decision(Mutation):
     candidate_id: str = Field(min_length=1, max_length=100)
     decision: Literal["kept", "rejected", "pending"]
+
+
+class RecommendationAccept(Mutation):
+    start_idx: int = Field(ge=0, strict=True)
+    end_idx: int = Field(ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def increasing_range(self):
+        if self.start_idx >= self.end_idx:
+            raise ValueError("Rentang rekomendasi tidak valid.")
+        return self
 
 
 class Render(Mutation):
@@ -140,6 +151,50 @@ def message(ident: uuid.UUID, payload: Message):
         row.operation_id, row.status, row.error = str(payload.request_id), "queued", None
         row.data["progress"] = "Menunggu worker"
     dispatch(ident, str(payload.request_id))
+    return sessions.get(ident)
+
+
+@router.post("/api/agent/sessions/{ident}/recommendations/accept")
+def accept_recommendation(ident: uuid.UUID, payload: RecommendationAccept):
+    with sessions.locked(ident) as (db, row):
+        if str(payload.request_id) in row.data.get("requests", []):
+            return sessions.public(row)
+        sessions.ensure_idle(db, row)
+        check_version(row, payload.version)
+        if not row.data.get("source_ready"):
+            raise HTTPException(409, "Siapkan sumber sebelum memakai rekomendasi.")
+        recommendation = next((r for message in row.data.get("messages", []) if message.get("role") == "assistant"
+            for r in message.get("recommendations", [])
+            if r.get("start_idx") == payload.start_idx and r.get("end_idx") == payload.end_idx), None)
+        if recommendation is None:
+            raise HTTPException(404, "Rentang itu bukan rekomendasi dari sesi ini.")
+        candidates = row.data.get("candidates", [])
+        if any(c.get("start_idx") == payload.start_idx and c.get("end_idx") == payload.end_idx for c in candidates):
+            raise HTTPException(409, "Rentang rekomendasi sudah ada di daftar klip.")
+
+        from agentic.editor import Candidate, merge_candidates, validate_candidate
+        from utils.ffmpeg_helpers import Deadline
+        context = worker.load_context(ident, Deadline(10))
+        words = context["words"]
+        a, b = payload.start_idx, payload.end_idx
+        if b >= len(words):
+            raise HTTPException(422, "Rentang rekomendasi melewati transkrip sumber.")
+        opening = " ".join(w["w"] for w in words[a:min(b + 1, a + 6)])
+        closing = " ".join(w["w"] for w in words[max(a, b - 5):b + 1])
+        try:
+            candidate = Candidate(start_idx=a, end_idx=b, title=recommendation["title"][:100],
+                reason=recommendation["reason"], opening_quote=opening, closing_quote=closing)
+            validate_candidate(candidate, words, context["meta"].get("duration"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if any(c.get("decision") == "kept" and a <= c["end_idx"] and c["start_idx"] <= b for c in candidates):
+            raise HTTPException(409, "Rentang rekomendasi bertumpang tindih dengan klip yang dipertahankan.")
+        updated = merge_candidates(str(ident), candidates, [candidate], words)
+        if len(updated) == len(candidates):
+            raise HTTPException(409, "Rentang rekomendasi sudah ada di daftar klip.")
+        row.data["candidates"] = updated
+        track(row, payload)
+        row.data["version"] = row.data.get("version", 0) + 1
     return sessions.get(ident)
 
 

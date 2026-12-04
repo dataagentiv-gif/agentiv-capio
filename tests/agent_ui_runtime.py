@@ -34,9 +34,11 @@ def answer(messages, info):
     overview = not data.get("feedback")
     a = 6 if "alternatif" in data.get("feedback", "").lower() else 0
     if not returns:
-        return ModelResponse(parts=[ToolCallPart("read_transcript",{"page_numbers":[0]})] if overview else [ToolCallPart("read_ranges",{"ranges":[{"start_idx":a,"end_idx":a+3}]})])
+        ranges = [{"start_idx":a,"end_idx":a+3}]
+        if a != 6:ranges.append({"start_idx":6,"end_idx":9})
+        return ModelResponse(parts=[ToolCallPart("read_transcript",{"page_numbers":[0]})] if overview else [ToolCallPart("read_ranges",{"ranges":ranges})])
     output = {"message":"Sumber siap. Beri arahan lewat chat.","overview":{"summary":"Demonstrasi sumber", "topics":[{"start_idx":0,"end_idx":11,"title":"Produk", "summary":"Demonstrasi produk","opening_quote":"kata0 kata1 kata2","closing_quote":"kata9 kata10 kata11"}]}} if overview else {
-        "message":"Silakan tinjau kandidat.","recommendations":[{"title":"Pelajaran untuk pemula","reason":"Sudut dari sumber","start_idx":a,"end_idx":a+3}],"editorial":{"understanding":"Tonjolkan kemudahan produk untuk pemula"},"candidates":[{"start_idx":a,"end_idx":a+3,"title":"Kemudahan produk", "reason":"Pesan sesuai brief", "concern":"Periksa konteks",
+        "message":"Silakan tinjau kandidat.","recommendations":[{"title":"Pelajaran terkait","reason":"Sudut dari sumber","start_idx":6,"end_idx":9}],"editorial":{"understanding":"Tonjolkan kemudahan produk untuk pemula"},"candidates":[{"start_idx":a,"end_idx":a+3,"title":"Kemudahan produk", "reason":"Pesan sesuai brief", "concern":"Periksa konteks",
         "opening_quote":" ".join(f"kata{i}" for i in range(a,a+3)), "closing_quote":" ".join(f"kata{i}" for i in range(a+1,a+4))}]}
     return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name,output)])
 

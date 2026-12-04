@@ -17,17 +17,16 @@ from utils.logging import get
 
 log = get(__name__)
 
-CHUNK_SEC = 1200.0  # 20 menit
+CHUNK_SEC = 600.0  # 10 menit
 
 
 def _chunks(audio: Path, workdir: Path, duration: float, deadline) -> tuple[list, list]:
-    """Cabang untuk audio melebihi batas provider.
+    """Cabang untuk audio yang lebih panjang dari batas aman per permintaan.
 
-    CHUNK_SEC dipatok ke batas Gemini: word timestamp ditolak di atas 30 menit
-    per request, jadi 20 menit menyisakan margin aman. Sengaja dibiarkan
-    sederhana: potong tepat 20 menit tanpa menyesuaikan ke jeda bicara. Satu
-    kata terpotong di batas chunk tiap 20 menit tidak mengubah hasil seleksi
-    momen.
+    CHUNK_SEC dipatok 10 menit untuk menjaga kualitas timestamp kata pada
+    sumber panjang. Sengaja dibiarkan sederhana: potong tepat di batas chunk
+    tanpa menyesuaikan ke jeda bicara. Satu kata terpotong di batas itu tidak
+    mengubah hasil seleksi momen.
     """
     words: list[dict] = []
     sentences: list[dict] = []
@@ -39,7 +38,7 @@ def _chunks(audio: Path, workdir: Path, duration: float, deadline) -> tuple[list
         ffmpeg(
             [
                 # Nama diambil dari argumen, bukan ditulis literal: cabang ini
-                # cuma hidup pada audio >2,3 jam, jadi kaitan diam-diam ke satu
+                # cuma hidup pada audio panjang, jadi kaitan diam-diam ke satu
                 # nama file akan rusak tanpa ketahuan sampai ada yang benar-benar
                 # memproses podcast panjang.
                 "-ss", f"{off:.3f}", "-i", audio.name,
@@ -68,13 +67,27 @@ def run(ctx: dict) -> dict:
     # pesan error yang sudah pasti.
     asr.check_config()
 
-    if audio.stat().st_size <= asr.size_limit() and duration <= asr.duration_limit():
+    if audio.stat().st_size <= asr.size_limit() and duration <= min(asr.duration_limit(), CHUNK_SEC):
         words, sentences = asr.transcribe(audio, 0.0)
     else:
         words, sentences = _chunks(audio, workdir, duration, ctx["deadline"])
 
     if not words:
         raise RuntimeError("Transkrip kosong — audio kemungkinan tanpa suara")
+
+    timestamp_invalid = sum(
+        not math.isfinite(w["s"])
+        or not math.isfinite(w["e"])
+        or w["s"] < 0
+        or w["e"] <= w["s"]
+        or w["e"] > duration + 0.5
+        for w in words
+    )
+    if timestamp_invalid:
+        raise RuntimeError(
+            f"Transkrip memiliki {timestamp_invalid} kata bertimestamp di luar durasi video; "
+            "hasil dibatalkan agar batas klip tidak salah. Coba proses ulang sumber."
+        )
 
     # Re-index setelah semua chunk digabung; `i` inilah yang dipakai LLM di
     # Stage 3 untuk menunjuk batas segmen.

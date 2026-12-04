@@ -13,7 +13,7 @@ from pydantic_ai.usage import UsageLimits
 
 from config.settings import settings
 from pipeline.stages.segment import _anchor_kalimat
-from utils.ffmpeg_helpers import ffmpeg
+from utils.ffmpeg_helpers import ffmpeg, silence_range
 
 _SEARCH_STOP_WORDS = {"yang", "dan", "atau", "dari", "untuk", "dengan", "dalam", "pada", "kalau", "ketika",
                       "bagaimana", "mengapa", "tentang", "jelaskan", "momen", "video", "klip", "brand", "bisa",
@@ -222,6 +222,31 @@ def validate_candidate(candidate, words, duration=None):
     return a, b, start, end
 
 
+def exact_requested_range(text):
+    match = re.search(
+        r"(?<![\w.])(?P<start>\d+(?:[.,]\d+)?)\s*(?:sampai(?:\s+dengan)?|hingga|to|[-–—])\s*"
+        r"(?P<end>\d+(?:[.,]\d+)?)\s*(?:detik|seconds?|secs?|s)\b",
+        text or "", re.IGNORECASE,
+    )
+    if not match:
+        return None
+    start, end = (float(value.replace(",", ".")) for value in match.group("start", "end"))
+    if not 0 <= start < end:
+        return None
+    return start, end
+
+
+def context_bounds(words, start_idx, end_idx):
+    starts = [w["s"] for w in words]
+    before = max(0, words[start_idx]["s"] - 15)
+    after = words[end_idx]["e"] + 15
+    lo = bisect.bisect_left(starts, before)
+    while lo > 0 and words[lo - 1]["e"] >= before:
+        lo -= 1
+    hi = bisect.bisect_right(starts, after) - 1
+    return max(0, lo), min(len(words) - 1, max(lo, hi))
+
+
 def merge_candidates(session_id, previous, proposed, words, replace_ids=()):
     retained = [dict(c) for c in previous if c["decision"] != "pending" or c["id"] not in replace_ids]
     by_id = {c["id"]: c for c in previous}
@@ -284,6 +309,7 @@ Petakan seluruh bagian yang diringkas, termasuk bagian akhir sumber; jangan mema
 Jangan mengaku memahami bagian yang belum dibaca. Maksimal 12 permintaan model dan 24 tools; dua permintaan terakhir tanpa tools.
 Gunakan batch tools agar cukup. Bila peta topik sudah lengkap, pakai indeksnya untuk search/read_ranges, jangan baca ulang halaman.
 Akhiri lebih awal dengan kandidat/rekomendasi yang sudah terverifikasi bila belum mencakup semuanya.
+Untuk permintaan timestamp persis, pastikan klaim ucapan cocok dengan timestamp kata yang beririsan; transkrip kosong bukan bukti pasti bahwa audio hening.
 Format transkrip tools: "[detik] indeks kata indeks kata ..."; indeks adalah nomor kata untuk start_idx/end_idx.
 Jika validasi menolak kandidat, perbaiki seluruh masalah dalam satu langkah. Batas durasi WAJIB, bukan opsional.
 Boleh keluarkan hanya kandidat valid dan jelaskan gagasan lain yang belum ditemukan; jangan ulangi kandidat invalid demi jumlah.
@@ -334,14 +360,11 @@ Tidak menyetujui render. Maksimal 20 kandidat per balasan.
         if not 1 <= len(ranges) <= 8:
             raise ModelRetry("Baca 1–8 rentang dalam satu batch.")
         result, batch_reads = [], []
-        starts = [w["s"] for w in words]
-        ends = [w["e"] for w in words]
         for r in ranges:
             a, b = r.start_idx, r.end_idx
             if not 0 <= a <= b < len(words) or b - a >= 1000:
                 raise ModelRetry("Indeks rentang tidak valid atau rentang melebihi 1000 kata.")
-            lo = bisect.bisect_left(ends, max(0, words[a]["s"] - 15))
-            hi = min(len(words) - 1, bisect.bisect_right(starts, words[b]["e"] + 15) - 1)
+            lo, hi = context_bounds(words, a, b)
             batch_reads.append((lo, hi))
             result.append({"start_idx": a, "end_idx": b, "duration": round(words[b]['e'] - words[a]['s'], 2),
                            "opening_quote": " ".join(w['w'] for w in words[a:min(a+6,b+1)]),
@@ -444,8 +467,7 @@ Tidak menyetujui render. Maksimal 20 kandidat per balasan.
                         continue
                     a,b = c.start_idx,c.end_idx
                     start,end = float(words[a]["s"]),float(words[b]["e"])
-                lo = next((i for i, w in enumerate(words) if w["e"] >= max(0, start - 15)), 0)
-                hi = max(i for i, w in enumerate(words) if w["s"] <= end + 15)
+                lo, hi = context_bounds(words, a, b)
                 if not any(x <= lo and hi <= y for x, y in reads):
                     errors.append(f"{label}: WAJIB read_ranges start_idx={a}, end_idx={b}; konteks sebelum/sesudah belum dibaca lengkap.")
                 text = normalized(" ".join(w["w"] for w in words[a:b + 1])).split()
@@ -521,6 +543,9 @@ Tidak menyetujui render. Maksimal 20 kandidat per balasan.
 
 async def turn(session, ctx, model, event=lambda name: None):
     data = session["data"]
+    words = ctx["words"]
+    deadline = ctx["deadline"]
+    overview_only = bool(data.get("needs_overview") and not data.get("pending"))
     messages = [dict(m, id=m.get("id", f"legacy-{i}")) for i, m in enumerate(data.get("messages", []))]
     focus, alternatives = editorial_focus(session)
     previous_recommendations=[r for m in data.get("messages",[]) if m.get("role")=="assistant" for r in m.get("recommendations",[])]
@@ -590,6 +615,43 @@ async def turn(session, ctx, model, event=lambda name: None):
             ctx["failed_history"] = ModelMessagesTypeAdapter.dump_python(captured, mode="json")
             ctx["failed_tool_calls"] = sum(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
             raise
+    if not overview_only:
+        requested_range = exact_requested_range(data.get("pending", ""))
+        if requested_range:
+            start, end = requested_range
+            duration = end - start
+            has_transcript_words = any(float(word["s"]) < end and float(word["e"]) > start for word in words)
+            limits = f"{settings.MIN_CLIP_SEC:g}–{settings.MAX_CLIP_SEC:g} detik"
+            if duration < settings.MIN_CLIP_SEC:
+                reason = f"Durasi {duration:.2f} detik di bawah batas klip {limits}."
+            elif duration > settings.MAX_CLIP_SEC:
+                reason = f"Durasi {duration:.2f} detik di atas batas klip {limits}."
+            elif not has_transcript_words:
+                reason = "Transkrip tidak memiliki kata pada rentang persis ini."
+            else:
+                reason = "Rentang hening ini tidak dijadikan kandidat."
+            audio_silent = None
+            audio_path = Path(ctx["audio"]) if ctx.get("audio") else None
+            if audio_path and audio_path.is_file():
+                try:
+                    audio_silent = silence_range(audio_path, start, end, deadline,
+                        settings.SILENCE_NOISE_DB, settings.SILENCE_MIN_DUR)
+                except TimeoutError:
+                    raise
+                except (OSError, RuntimeError):
+                    pass
+            if audio_silent or not has_transcript_words:
+                observation = (
+                    "Audio pada rentang ini terdeteksi hening, meski transkrip mencatat ucapan."
+                    if audio_silent and has_transcript_words else
+                    "Audio pada rentang ini terdeteksi hening." if audio_silent else
+                    "Transkrip tidak menemukan ucapan pada rentang persis ini."
+                )
+                suggestion = " Ada rentang alternatif untuk dipratinjau di bawah." if result.output.recommendations else ""
+                result.output.message = (
+                    f"{observation} Rentang persis {start:.2f}–{end:.2f} detik. "
+                    f"{reason} Belum ada klip untuk rentang persis ini.{suggestion}"
+                )
     if result.output.overview:
         prior = set(data.get("overview", {}).get("pages_seen", []))
         pages = sorted(prior | agent.capio_pages)

@@ -83,9 +83,31 @@
     const knowledgeHTML=`<h3>Isi sumber ${overview.partial?'· Ringkasan parsial':''}</h3><p>${esc(overview.summary||overview.warning||'Ringkasan dibuat setelah sumber siap.')}</p>${(overview.topics||[]).map(t=>`<p><button class="btn sm ghost" data-topic="${t.start}">${time(t.start)}–${time(t.end)}</button> <strong>${esc(t.title)}</strong> ${esc(t.summary)}</p>`).join('')}<h3>Pemahaman Agent terakhir</h3>${latestDirection?`<details><summary>Arahan pengguna terbaru</summary><p>${esc(latestDirection.text)}</p></details>`:''}${latestDirection&&['failed','cancelled'].includes(session.status)?'<p class="sub">Arahan terbaru belum selesai diproses; pemahaman di bawah berasal dari putaran terakhir yang selesai.</p>':''}<p>${esc(editorial.understanding||'Sampaikan momen atau pesan yang ingin ditonjolkan melalui chat.')}</p>${(editorial.rules||[]).map(r=>`<p>• ${esc(r.text)}</p>`).join('')}${['assumptions','unknowns'].map(k=>(editorial[k]||[]).length?`<p><strong>${k==='assumptions'?'Asumsi Agent':'Belum diketahui'}:</strong> ${editorial[k].map(esc).join('; ')}</p>`:'').join('')}`;
     if($('knowledge').dataset.version!==String(session.version)){const opened=[...$('knowledge').querySelectorAll('details')].map(d=>d.open);$('knowledge').innerHTML=knowledgeHTML;$('knowledge').querySelectorAll('details').forEach((d,i)=>d.open=!!opened[i]);$('knowledge').dataset.version=String(session.version);}
     $('knowledge').querySelectorAll('[data-topic]').forEach(b=>b.onclick=()=>{stopAt=null;$('video').currentTime=Number(b.dataset.topic);$('video').play().catch(fail);});
-    const chat = session.messages.map(m=>`<article class="agent-message" data-role="${esc(m.role)}"><strong>${m.role==='user'?'Editor':'Agent'}</strong><p>${esc(m.text)}</p>${(m.recommendations||[]).map(r=>`<div class="agent-recommendation"><strong>${esc(r.title)}</strong><p>${esc(r.reason)}</p><small>${time(r.start)}–${time(r.end)} · Sudut untuk dieksplorasi, belum siap render</small><button class="btn sm ghost" data-angle="${esc(r.title)}">Cari klip dari sudut ini</button></div>`).join('')}</article>`).join('');
+    const limits=session.clip_limits||{min:30,max:90};
+    const chat = session.messages.map(m=>{
+      const recommendations=(m.recommendations||[]).map(r=>{
+        const duration=r.end-r.start, valid=duration>=limits.min&&duration<=limits.max;
+        const exists=session.candidates.some(c=>c.start_idx===r.start_idx&&c.end_idx===r.end_idx);
+        const durationNote=duration<limits.min?`Di bawah minimum ${limits.min} dtk`:duration>limits.max?`Melebihi maksimum ${limits.max} dtk`:'Rekomendasi, belum jadi kandidat';
+        return `<div class="agent-recommendation"><strong>${esc(r.title)}</strong><p>${esc(r.reason)}</p><small>${time(r.start)}–${time(r.end)} · ${duration.toFixed(1)} dtk · ${durationNote}</small><div class="actions"><button class="btn sm ghost" data-preview="${r.start},${r.end}" data-title="${esc(r.title)}" ${active()||busy?'disabled':''}>Pratinjau</button><button class="btn sm" data-accept="${r.start_idx},${r.end_idx}" ${!valid||exists||active()||busy?'disabled':''}>${exists?'Sudah di shortlist':valid?'Pakai rentang ini':'Di luar batas durasi'}</button><button class="btn sm ghost" data-edit="${r.start},${r.end}" ${active()||busy?'disabled':''}>Edit rentang lewat chat</button></div></div>`;
+      }).join('');
+      return `<article class="agent-message" data-role="${esc(m.role)}"><strong>${m.role==='user'?'Editor':'Agent'}</strong><p>${esc(m.text)}</p>${recommendations}</article>`;
+    }).join('');
     if ($('messages').innerHTML !== chat) {const area=$('chat-scroll'), bottom=area.scrollHeight-area.scrollTop-area.clientHeight<80; const position=area.scrollTop; $('messages').innerHTML=chat;area.scrollTop=bottom?area.scrollHeight:position;}
-    $('messages').querySelectorAll('[data-angle]').forEach(b=>{b.disabled=active()||busy;b.onclick=()=>{$('feedback').value=`Cari klip utuh tentang ${b.dataset.angle}`;resizeComposer();$('feedback').focus();};});
+    $('messages').querySelectorAll('[data-preview]').forEach(b=>b.onclick=()=>{
+      const [start,end]=b.dataset.preview.split(',').map(Number);
+      panels(true);tab(false);stopAt=end;video.currentTime=start;video.play().catch(fail);
+      $('playing').textContent=`${b.dataset.title} · ${time(start)}–${time(end)}`;
+    });
+    $('messages').querySelectorAll('[data-accept]').forEach(b=>b.onclick=()=>{
+      const [start_idx,end_idx]=b.dataset.accept.split(',').map(Number);
+      mutate('recommendations/accept',{start_idx,end_idx});
+    });
+    $('messages').querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{
+      const [start,end]=b.dataset.edit.split(',').map(Number);
+      panels(false);$('feedback').value=`Cari klip utuh sekitar ${start.toFixed(2)} sampai ${end.toFixed(2)} detik. Sesuaikan rentangnya agar mencakup satu gagasan lengkap.`;
+      resizeComposer();$('feedback').focus();
+    });
     $('renders').innerHTML = session.renders.map(r=>`<p>Render ${esc(r.job_id.slice(0,8))} · <a href="/process#${esc(r.job_id)}">Proses</a> · <a href="/results#${esc(r.job_id)}">Hasil</a></p>`).join('');
     const video = $('video'); video.hidden = !session.source_ready;
     const src = `/api/agent/sessions/${session.id}/source`;
@@ -132,7 +154,7 @@
     try {
       const result=await api(`/api/agent/sessions/${id}/${action}`,'POST',payload);
       pending.delete(key); activeSeconds=Math.max(0,activeSeconds-payload.editor_seconds);
-      if(session?.id===id) {session=result;if(action==='decisions'&&extra.decision==='kept'&&renderSelection.size<20)renderSelection.add(extra.candidate_id);if(action==='messages'){$('feedback').value='';drafts.delete(id);resizeComposer();}}
+      if(session?.id===id) {session=result;if(action==='decisions'&&extra.decision==='kept'&&renderSelection.size<20)renderSelection.add(extra.candidate_id);if(action==='messages'){$('feedback').value='';drafts.delete(id);resizeComposer();}if(action==='recommendations/accept'){panels(true);tab(false);}}
       await listing();
     } catch(e) {if(e.status && e.status<500)pending.delete(key);fail(e);await load().catch(fail);}
     finally {busy=false;draw();}

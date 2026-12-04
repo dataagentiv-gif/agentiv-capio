@@ -1,9 +1,8 @@
 """Stage 2, khususnya cabang chunking.
 
-`_chunks()` aktif kalau audio melebihi batas provider — Gemini menolak word
-timestamp di atas 30 menit per request, jadi CHUNK_SEC dipatok 20 menit untuk
-margin aman. Jauh lebih sering tersentuh daripada saat masih Groq (limit lama
-≈2,3 jam): sudah diverifikasi end-to-end pada podcast 2,44 jam sungguhan
+`_chunks()` aktif kalau audio melebihi batas provider atau chunk lokal 10 menit.
+Jauh lebih sering tersentuh daripada saat masih Groq (limit lama ≈2,3 jam):
+perubahan diuji pada video 28 menit yang sama
 (lihat README), tapi logika penggabungannya tetap diuji di sini dengan ASR
 dipalsukan supaya tiap edge case (urutan, offset, index) bisa dipastikan tanpa
 menunggu audio panjang beneran.
@@ -72,20 +71,22 @@ def palsu(monkeypatch):
 # --- kapan chunking dipakai ---
 
 def test_audio_kecil_tidak_dipecah(ctx, palsu):
+    ctx["meta"]["duration"] = 300.0
     panggilan = palsu(10_000, [([kata("a", 0, 1)], [])])
     transcribe.run(ctx)
     assert panggilan == [0.0], "audio di bawah batas tidak boleh dipecah"
 
 
-def test_audio_besar_dipecah_per_20_menit(ctx, palsu):
-    """3000 detik / 1200 = 2,5 -> 3 chunk."""
+def test_audio_besar_dipecah_per_10_menit(ctx, palsu):
+    """3000 detik / 600 = 5 chunk."""
     panggilan = palsu(10, [([kata("a", 0, 1)], [])])
     transcribe.run(ctx)
-    assert panggilan == [0.0, 1200.0, 2400.0]
+    assert panggilan == [0.0, 600.0, 1200.0, 1800.0, 2400.0]
 
 
 def test_tepat_di_batas_tidak_dipecah(ctx, palsu):
     """`<=` bukan `<`: file berukuran persis batas masih diterima provider."""
+    ctx["meta"]["duration"] = 300.0
     panggilan = palsu(100, [([kata("a", 0, 1)], [])])
     transcribe.run(ctx)
     assert len(panggilan) == 1
@@ -95,7 +96,15 @@ def test_batas_durasi_provider_memicu_chunking(ctx, palsu, monkeypatch):
     panggilan = palsu(10_000, [([kata("a", 0, 1)], [])])
     monkeypatch.setattr(transcribe.asr, "duration_limit", lambda: 1200.0)
     transcribe.run(ctx)
-    assert panggilan == [0.0, 1200.0, 2400.0]
+    assert panggilan == [0.0, 600.0, 1200.0, 1800.0, 2400.0]
+
+
+def test_duration_diatas_chunk_dipecah_sebelum_batas_provider(ctx, palsu, monkeypatch):
+    ctx["meta"]["duration"] = 900.0
+    panggilan = palsu(10_000, [([kata("a", 0, 1)], [])])
+    monkeypatch.setattr(transcribe.asr, "duration_limit", lambda: 1200.0)
+    transcribe.run(ctx)
+    assert panggilan == [0.0, 600.0]
 
 
 # --- penggabungan chunk ---
@@ -106,7 +115,7 @@ def test_offset_tiap_chunk_ditambahkan(ctx, palsu):
     palsu(10, [([kata("a", 0, 1)], []), ([kata("b", 5, 6)], []),
                ([kata("c", 10, 11)], [])])
     out = transcribe.run(ctx)
-    assert [w["s"] for w in out["words"]] == [0, 1205, 2410]
+    assert [w["s"] for w in out["words"]] == [0, 605, 1210, 1810, 2410]
 
 
 def test_index_dinomori_ulang_berurutan(ctx, palsu):
@@ -130,8 +139,8 @@ def test_kalimat_dari_semua_chunk_ikut_terkumpul(ctx, palsu):
     kedua hilang, separuh video kehilangan seluruh anchor-nya."""
     palsu(10, [([kata("a", 0, 1)], [{"text": "Satu.", "s": 0, "e": 1}])])
     out = transcribe.run(ctx)
-    assert len(out["sentences"]) == 3
-    assert [s["s"] for s in out["sentences"]] == [0, 1200, 2400]
+    assert len(out["sentences"]) == 5
+    assert [s["s"] for s in out["sentences"]] == [0, 600, 1200, 1800, 2400]
 
 
 def test_kalimat_diurutkan_berdasarkan_waktu(ctx, palsu):
@@ -149,6 +158,12 @@ def test_transkrip_kosong_melempar_error(ctx, palsu):
     membingungkan — lebih baik gagal dengan sebab yang disebut."""
     palsu(10_000, [([], [])])
     with pytest.raises(RuntimeError, match="Transkrip kosong"):
+        transcribe.run(ctx)
+
+
+def test_timestamp_kata_di_luar_durasi_menggagalkan_transkrip(ctx, palsu):
+    palsu(10_000, [([kata("a", 100, 4000)], [])])
+    with pytest.raises(RuntimeError, match="bertimestamp di luar durasi"):
         transcribe.run(ctx)
 
 
@@ -185,7 +200,7 @@ def test_chunk_membaca_nama_file_audio_yang_sebenarnya(tmp_path, monkeypatch):
     """Nama file sempat ditulis literal "audio.ogg" di perintah ffmpeg,
     sementara nama sebenarnya datang lewat argumen. Selama keduanya kebetulan
     sama tidak ada yang terlihat — dan cabang ini cuma hidup pada audio
-    >20 menit, jadi kerusakannya baru ketahuan belakangan."""
+    >10 menit, jadi kerusakannya baru ketahuan belakangan."""
     dipakai = []
     monkeypatch.setattr(transcribe, "ffmpeg",
                         lambda args, *a, **k: dipakai.append(args[args.index("-i") + 1]))

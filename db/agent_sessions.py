@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from db.models import AgentSession, Job, Status, session_scope
+from config.settings import settings
 
 ACTIVE = {"queued", "preparing", "thinking", "cancelling"}
 
@@ -21,6 +22,7 @@ def public(row):
             "source_ready": d.get("source_ready", False), "metrics": d.get("metrics", {}),
             "progress": d.get("progress", ""), "overview": d.get("overview", {}),
             "editorial": d.get("editorial", {}), "source_duration": d.get("source_duration"),
+            "clip_limits": {"min": settings.MIN_CLIP_SEC, "max": settings.MAX_CLIP_SEC},
             "created_at": row.created_at.isoformat() if row.created_at else None}
 
 

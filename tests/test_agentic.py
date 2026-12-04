@@ -54,6 +54,55 @@ def test_candidates_are_source_anchored_and_kept_immutable():
         editor.validate_candidate(candidate(), broken)
 
 
+def test_exact_timestamp_without_transcript_words_is_explained_from_evidence(tmp_path):
+    request = "Jadikan segmen 804.45 sampai 805.52 detik sebagai satu klip."
+    assert editor.exact_requested_range(request) == (804.45, 805.52)
+    assert editor.exact_requested_range("Ambil 5.45–6.52 detik") == (5.45, 6.52)
+    session = {"brief": "", "data": {"pending": request}}
+    def answer(messages, info):
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
+            "message": "Segmen ini berisi beberapa kata ucapan.", "candidates": [],
+        })])
+    ctx = {"words": words(), "sentences": [], "meta": {"duration": 900},
+           "deadline": Deadline(30), "workdir": tmp_path}
+    reply, _, _ = asyncio.run(editor.turn(session, ctx, FunctionModel(answer)))
+    assert "tidak menemukan ucapan" in reply.message
+    assert "804.45–805.52 detik" in reply.message
+    assert "beberapa kata ucapan" not in reply.message
+
+
+def test_detected_audio_silence_overrides_overlapping_transcript_word(tmp_path, monkeypatch):
+    request = "Jadikan segmen 804.45 sampai 805.52 detik sebagai satu klip."
+    source_words = words() + [{"i": 12, "w": "Because", "s": 805.5, "e": 805.8}]
+    audio = tmp_path / "audio.ogg"
+    audio.touch()
+    monkeypatch.setattr(editor, "silence_range", lambda *args: True)
+    session = {"brief": "", "data": {"pending": request}}
+    def answer(messages, info):
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
+            "message": "Segmen ini berisi beberapa kata ucapan.", "candidates": [],
+        })])
+    ctx = {"words": source_words, "sentences": [], "meta": {"duration": 900},
+           "deadline": Deadline(30), "workdir": tmp_path, "audio": audio}
+    reply, _, _ = asyncio.run(editor.turn(session, ctx, FunctionModel(answer)))
+    assert "terdeteksi hening, meski transkrip mencatat ucapan" in reply.message
+    assert "beberapa kata ucapan" not in reply.message
+
+
+def test_silence_range_requires_the_whole_selected_interval(tmp_path):
+    from utils.ffmpeg_helpers import silence_range
+    audio = tmp_path / "speech-silence-speech.wav"
+    ffmpeg([
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=0.5",
+        "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=0.5",
+        "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+        "-map", "[out]", "-c:a", "pcm_s16le", str(audio),
+    ], Deadline(30))
+    assert silence_range(audio, 0.6, 1.4, Deadline(30), -30, 0.25)
+    assert not silence_range(audio, 0.2, 0.8, Deadline(30), -30, 0.25)
+
+
 def test_tools_history_and_bounded_turn(tmp_path):
     events = []
     def respond(messages, info):
@@ -319,6 +368,32 @@ def test_sessions_idempotency_version_preview_and_render_snapshot(dbclient):
     assert jobs.get(job["job_id"])["status"] == "failed"
     assert c.get('/agent').status_code == 200
     assert 'Agent \u00b7 Beta' in c.get('/').text
+
+
+def test_recommendation_acceptance_uses_source_range_and_stays_pending(dbclient):
+    from db import agent_sessions as sessions
+    c = dbclient.client
+    s = prepared(c)
+    with sessions.locked(s["id"]) as (_, row):
+        row.data["messages"].append({"role": "assistant", "text": "Sudut terkait", "recommendations": [{
+            "title": "Utang dan bunga", "reason": "Konteks dari sumber",
+            "start_idx": 6, "end_idx": 9, "start": 6.0, "end": 9.9,
+        }]})
+    base = f'/api/agent/sessions/{s["id"]}'
+    payload = mutation(s, start_idx=6, end_idx=9)
+    accepted = c.post(base + "/recommendations/accept", json=payload)
+    assert accepted.status_code == 200, accepted.text
+    data = accepted.json()
+    picked = next(c for c in data["candidates"] if c["start_idx"] == 6)
+    assert picked["end_idx"] == 9 and picked["title"] == "Utang dan bunga"
+    assert picked["decision"] == "pending"
+    assert c.post(base + "/recommendations/accept", json=payload).json()["version"] == data["version"]
+    assert len(c.get(base).json()["candidates"]) == 2
+    stale = mutation(data, start_idx=6, end_idx=9)
+    stale["version"] -= 1
+    assert c.post(base + "/recommendations/accept", json=stale).status_code == 409
+    missing = mutation(data, start_idx=1, end_idx=4)
+    assert c.post(base + "/recommendations/accept", json=missing).status_code == 404
 
 
 def test_recovery_queue_failure_and_revision(dbclient, monkeypatch):
@@ -593,6 +668,37 @@ def test_invalid_candidates_retried_once_then_excluded(problem,tmp_path):
     reply,_,usage=asyncio.run(editor.turn(session,ctx,FunctionModel(answer)))
     assert reply.candidates==[] and len(ctx['candidate_rejections'])==2 and usage.requests <=3
     if problem=='quote':assert 'end_idx=9' in str(ctx['candidate_rejections'])
+
+
+def test_candidate_survives_context_reread_with_out_of_order_word_ends(tmp_path,monkeypatch):
+    monkeypatch.setattr(settings,'MIN_CLIP_SEC',30)
+    monkeypatch.setattr(settings,'MAX_CLIP_SEC',120)
+    source_words=[{'i':i,'w':f'kata{i}','s':i*.314,'e':i*.314+.3} for i in range(700)]
+    for i in range(31,121):source_words[i]['e']=1200.0
+    proposed=editor.Candidate(start_idx=375,end_idx=552,title='Fungsi uang',reason='Gagasan utuh',concern='',
+        opening_quote='kata375 kata376 kata377',closing_quote='kata550 kata551 kata552')
+    step=0
+    def answer(messages,info):
+        nonlocal step
+        step+=1
+        if step==1:
+            return ModelResponse(parts=[ToolCallPart('read_ranges',{'ranges':[{'start_idx':375,'end_idx':548}]})])
+        if step==3:
+            return ModelResponse(parts=[ToolCallPart('read_ranges',{'ranges':[{'start_idx':365,'end_idx':560}]})])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name,{'message':'Klip ditemukan','candidates':[proposed.model_dump()]})])
+    session={'brief':'','data':{'pending':'Cari satu klip utuh'}}
+    ctx={'words':source_words,'sentences':[],'deadline':Deadline(30),'workdir':tmp_path}
+    reply,_,_=asyncio.run(editor.turn(session,ctx,FunctionModel(answer)))
+    assert len(reply.candidates)==1 and reply.candidates[0].start_idx==375 and reply.candidates[0].end_idx==552
+    assert len(ctx['candidate_rejections'])==1
+
+
+def test_context_bounds_clamps_video_edges_and_ignores_distant_bad_end():
+    source_words=[{'i':i,'w':f'kata{i}','s':i*.314,'e':i*.314+.3} for i in range(700)]
+    source_words[31]['e']=1200.0
+    assert editor.context_bounds(source_words,375,552)==(327,600)
+    assert editor.context_bounds(source_words,0,0)[0]==0
+    assert editor.context_bounds(source_words,699,699)[1]==699
 
 
 def test_valid_candidate_survives_other_invalid_candidate(tmp_path):
